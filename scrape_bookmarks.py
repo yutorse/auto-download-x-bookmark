@@ -71,6 +71,12 @@ def infinite_scroll(page, max_scrolls: int, wait_ms: int) -> None:
 def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, workers: int) -> None:
 	ensure_dir(out_dir)
 
+	# 統計用
+	total_media = sum(len(media_list) for media_list in grouped.values())
+	successful_downloads = 0
+	failed_downloads = 0
+	failed_details = []
+
 	# 直列でも十分だが、HTTP/2 + keep-alive である程度高速
 	with httpx.Client(follow_redirects=True, timeout=30.0, headers={
 		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X)"
@@ -86,8 +92,33 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, wor
 					r.raise_for_status()
 					with open(path, "wb") as f:
 						f.write(r.content)
+					successful_downloads += 1
 				except Exception as e:
-					print(f"FAILED {url} -> {path}: {e}")
+					failed_downloads += 1
+					media_type = "動画" if is_video else "画像"
+					failed_details.append({
+						"tweet_id": tweet_id,
+						"media_type": media_type,
+						"url": url,
+						"filename": filename,
+						"error": str(e)
+					})
+					print(f"❌ ダウンロード失敗 [{media_type}] tweet_id={tweet_id}, filename={filename}")
+					print(f"   URL: {url}")
+					print(f"   エラー: {e}")
+
+	# 最終統計を表示
+	print(f"\n📊 ダウンロード結果:")
+	print(f"   成功: {successful_downloads}/{total_media}")
+	print(f"   失敗: {failed_downloads}/{total_media}")
+	
+	if failed_details:
+		print(f"\n❌ 失敗したメディア詳細:")
+		for detail in failed_details:
+			print(f"   tweet_id={detail['tweet_id']} [{detail['media_type']}] {detail['filename']}")
+			print(f"   URL: {detail['url']}")
+			print(f"   エラー: {detail['error']}")
+			print()
 
 
 def main() -> None:
