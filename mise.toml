@@ -9,4 +9,5 @@ python.uv_venv_auto = true
 setup = "uv venv --seed && uv pip install -r requirements.txt && uv run -m playwright install"
 login = "uv run login.py --storage storage_state.json"
 scrape = "uv run scrape_bookmarks.py --storage storage_state.json --out downloads --headless true --max-scrolls 100"
+photos-auth = "uv run photos_auth.py --test"
 
