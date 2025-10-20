@@ -1,0 +1,8 @@
+.DS_Store
+.user-data
+.venv
+.python-version.uv
+uv.lock
+downloads
+storage_state.json
+__pycache__

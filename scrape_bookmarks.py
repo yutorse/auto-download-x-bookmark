@@ -1,0 +1,150 @@
+import argparse
+import time
+from collections import defaultdict
+from typing import Dict, List, Set, Tuple
+
+import httpx
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from tqdm import tqdm
+
+from utils import ensure_dir, sanitize_filename, derive_filename_from_url, to_orig_image_url, extract_tweet_id_from_article_href
+
+
+ArticleMedia = Tuple[str, str, bool]  # (tweet_id, media_url, is_video)
+
+
+essential_selectors = {
+	"article": "article",
+	"image": 'article img[src*="pbs.twimg.com/media"]',
+	"video": 'article [data-testid="videoPlayer"] video[src*="video.twimg.com"]',
+	"status_link": 'a[href*="/status/"]',
+}
+
+
+def collect_media_from_view(page) -> List[ArticleMedia]:
+	media: List[ArticleMedia] = []
+	# 各 article ごとに、status リンクから tweet_id を引き、その配下のメディアを取得
+	articles = page.query_selector_all(essential_selectors["article"])
+	for article in articles:
+		# 最初に見つかったステータスリンクを tweet_id 抽出に使用
+		status_link = article.query_selector(essential_selectors["status_link"]) if article else None
+		tweet_id = None
+		if status_link:
+			href = status_link.get_attribute("href") or ""
+			tweet_id = extract_tweet_id_from_article_href(href)
+		if not tweet_id:
+			continue
+
+		# 画像を収集
+		for img in article.query_selector_all('img[src*="pbs.twimg.com/media"]'):
+			src = img.get_attribute("src")
+			if not src:
+				continue
+			media.append((tweet_id, to_orig_image_url(src), False))
+
+		# 動画を収集
+		for video in article.query_selector_all('[data-testid="videoPlayer"] video[src*="video.twimg.com"]'):
+			src = video.get_attribute("src")
+			if not src:
+				continue
+			media.append((tweet_id, src, True))
+	return media
+
+
+def infinite_scroll(page, max_scrolls: int, wait_ms: int) -> None:
+	last_height = 0
+	same_count = 0
+	for i in range(max_scrolls):
+		page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+		time.sleep(wait_ms / 1000.0)
+		# 高さ変化がない場合はカウント
+		height = page.evaluate("document.body.scrollHeight")
+		if height == last_height:
+			same_count += 1
+			if same_count >= 3:
+				break
+		else:
+			same_count = 0
+			last_height = height
+
+
+def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, workers: int) -> None:
+	ensure_dir(out_dir)
+
+	# 直列でも十分だが、HTTP/2 + keep-alive である程度高速
+	with httpx.Client(follow_redirects=True, timeout=30.0, headers={
+		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X)"
+	}) as client:
+		for tweet_id, media_list in tqdm(grouped.items(), desc="tweets"):
+			tweet_dir = f"{out_dir}/{sanitize_filename(tweet_id)}"
+			ensure_dir(tweet_dir)
+			for idx, (url, is_video) in enumerate(media_list, start=1):
+				filename = derive_filename_from_url(url, idx, is_video)
+				path = f"{tweet_dir}/{filename}"
+				try:
+					r = client.get(url)
+					r.raise_for_status()
+					with open(path, "wb") as f:
+						f.write(r.content)
+				except Exception as e:
+					print(f"FAILED {url} -> {path}: {e}")
+
+
+def main() -> None:
+	parser = argparse.ArgumentParser(description="Scrape X bookmarks media (images and videos) without API")
+	parser.add_argument("--storage", default="storage_state.json", help="Path to storage state json")
+	parser.add_argument("--out", default="downloads", help="Output directory")
+	parser.add_argument("--headless", default="true", choices=["true", "false"], help="Run headless or not")
+	parser.add_argument("--max-scrolls", type=int, default=200, help="Max scroll iterations")
+	parser.add_argument("--scroll-wait-ms", type=int, default=1200, help="Wait ms after each scroll")
+	parser.add_argument("--download-workers", type=int, default=8, help="Download parallelism (reserved)")
+	args = parser.parse_args()
+
+	headless = args.headless.lower() == "true"
+
+	with sync_playwright() as p:
+		browser = p.chromium.launch(headless=headless)
+		context = browser.new_context(storage_state=args.storage)
+		page = context.new_page()
+		page.set_default_timeout(15000)
+		try:
+			page.goto("https://x.com/i/bookmarks", wait_until="domcontentloaded")
+		except PlaywrightTimeout:
+			# DOM が遅い場合もあるので継続
+			pass
+
+		# 最初の描画待ち（タイムラインが空の場合はそのまま続行）
+		try:
+			page.wait_for_selector(essential_selectors["article"], timeout=15000)
+		except PlaywrightTimeout:
+			pass
+
+		seen: Set[str] = set()  # tweet_id|url の複合キー
+		grouped: Dict[str, List[Tuple[str, bool]]] = defaultdict(list)
+
+		# 初回収集
+		for tweet_id, url, is_video in collect_media_from_view(page):
+			key = f"{tweet_id}|{url}"
+			if key in seen:
+				continue
+			seen.add(key)
+			grouped[tweet_id].append((url, is_video))
+
+		# スクロールしながら収集
+		for _ in tqdm(range(args.max_scrolls), desc="scroll"):
+			page.evaluate("window.scrollBy(0, window.innerHeight * 0.9)")
+			time.sleep(args.scroll_wait_ms / 1000.0)
+			for tweet_id, url, is_video in collect_media_from_view(page):
+				key = f"{tweet_id}|{url}"
+				if key in seen:
+					continue
+				seen.add(key)
+				grouped[tweet_id].append((url, is_video))
+
+		# ダウンロード
+		download_media(grouped, args.out, args.download_workers)
+		browser.close()
+
+
+if __name__ == "__main__":
+	main()
