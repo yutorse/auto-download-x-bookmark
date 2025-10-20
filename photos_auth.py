@@ -10,7 +10,7 @@ from googleapiclient.errors import HttpError
 
 
 # Google Photos API のスコープ
-SCOPES = ['https://www.googleapis.com/auth/photoslibrary']
+SCOPES = ['https://www.googleapis.com/auth/photoslibrary.appendonly']
 
 
 class GooglePhotosAuth:
