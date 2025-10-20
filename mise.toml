@@ -11,4 +11,5 @@ login = "uv run login.py --storage storage_state.json"
 scrape = "uv run scrape_bookmarks.py --storage storage_state.json --out downloads --headless true --max-scrolls 100"
 photos-auth = "uv run photos_auth.py --test"
 photos-upload = "uv run photos_upload.py"
+photos-batch = "uv run photos_batch_upload.py"
 

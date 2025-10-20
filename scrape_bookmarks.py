@@ -1,4 +1,6 @@
 import argparse
+import os
+import re
 import time
 from collections import defaultdict
 from typing import Dict, List, Set, Tuple
@@ -10,7 +12,7 @@ from tqdm import tqdm
 from utils import ensure_dir, sanitize_filename, derive_filename_from_url, to_orig_image_url, extract_tweet_id_from_article_href
 
 
-ArticleMedia = Tuple[str, str, bool]  # (tweet_id, media_url, is_video)
+ArticleMedia = Tuple[str, str, bool, str]  # (tweet_id, media_url, is_video, author_id)
 
 
 essential_selectors = {
@@ -18,6 +20,7 @@ essential_selectors = {
 	"image": 'article img[src*="pbs.twimg.com/media"]',
 	"video": 'article [data-testid="videoPlayer"] video[src*="video.twimg.com"]',
 	"status_link": 'a[href*="/status/"]',
+	"author_link": 'article a[href^="/"] [dir="ltr"]',  # ツイート作成者のリンク
 }
 
 
@@ -35,19 +38,48 @@ def collect_media_from_view(page) -> List[ArticleMedia]:
 		if not tweet_id:
 			continue
 
+		# ツイート作成者のIDを取得
+		author_id = "unknown"
+		
+		# 方法1: ユーザー名リンクから取得
+		user_link = article.query_selector('a[href^="/"][href$="/"]')
+		if user_link:
+			author_href = user_link.get_attribute("href") or ""
+			if author_href.startswith("/") and author_href.endswith("/"):
+				author_id = author_href.strip("/")
+		
+		# 方法2: @マーク付きのテキストから取得（フォールバック）
+		if author_id == "unknown":
+			user_name_element = article.query_selector('[data-testid="User-Name"]')
+			if user_name_element:
+				user_text = user_name_element.text_content() or ""
+				# "@username" の形式を探す
+				match = re.search(r'@(\w+)', user_text)
+				if match:
+					author_id = match.group(1)
+		
+		# 方法3: リンク内の@マーク付きテキストから取得（最後のフォールバック）
+		if author_id == "unknown":
+			at_elements = article.query_selector_all('a[href*="/"]')
+			for elem in at_elements:
+				text = elem.text_content() or ""
+				if text.startswith("@"):
+					author_id = text[1:]  # @を除く
+					break
+
 		# 画像を収集
 		for img in article.query_selector_all('img[src*="pbs.twimg.com/media"]'):
 			src = img.get_attribute("src")
 			if not src:
 				continue
-			media.append((tweet_id, to_orig_image_url(src), False))
+			media.append((tweet_id, to_orig_image_url(src), False, author_id))
 
 		# 動画を収集
 		for video in article.query_selector_all('[data-testid="videoPlayer"] video[src*="video.twimg.com"]'):
 			src = video.get_attribute("src")
 			if not src:
 				continue
-			media.append((tweet_id, src, True))
+			media.append((tweet_id, src, True, author_id))
 	return media
 
 
@@ -68,7 +100,7 @@ def infinite_scroll(page, max_scrolls: int, wait_ms: int) -> None:
 			last_height = height
 
 
-def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, workers: int) -> None:
+def download_media(grouped: Dict[str, List[Tuple[str, bool, str]]], out_dir: str, workers: int) -> None:
 	ensure_dir(out_dir)
 
 	# 統計用
@@ -84,8 +116,12 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, wor
 		for tweet_id, media_list in tqdm(grouped.items(), desc="tweets"):
 			tweet_dir = f"{out_dir}/{sanitize_filename(tweet_id)}"
 			ensure_dir(tweet_dir)
-			for idx, (url, is_video) in enumerate(media_list, start=1):
+			for idx, (url, is_video, author_id) in enumerate(media_list, start=1):
 				filename = derive_filename_from_url(url, idx, is_video)
+				# author_idをファイル名に含める
+				if author_id != "unknown":
+					name, ext = os.path.splitext(filename)
+					filename = f"{name}_{author_id}{ext}"
 				path = f"{tweet_dir}/{filename}"
 				try:
 					r = client.get(url)
@@ -98,12 +134,13 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, wor
 					media_type = "動画" if is_video else "画像"
 					failed_details.append({
 						"tweet_id": tweet_id,
+						"author_id": author_id,
 						"media_type": media_type,
 						"url": url,
 						"filename": filename,
 						"error": str(e)
 					})
-					print(f"❌ ダウンロード失敗 [{media_type}] tweet_id={tweet_id}, filename={filename}")
+					print(f"❌ ダウンロード失敗 [{media_type}] tweet_id={tweet_id}, author={author_id}, filename={filename}")
 					print(f"   URL: {url}")
 					print(f"   エラー: {e}")
 
@@ -115,7 +152,7 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool]]], out_dir: str, wor
 	if failed_details:
 		print(f"\n❌ 失敗したメディア詳細:")
 		for detail in failed_details:
-			print(f"   tweet_id={detail['tweet_id']} [{detail['media_type']}] {detail['filename']}")
+			print(f"   tweet_id={detail['tweet_id']} author={detail['author_id']} [{detail['media_type']}] {detail['filename']}")
 			print(f"   URL: {detail['url']}")
 			print(f"   エラー: {detail['error']}")
 			print()
@@ -151,26 +188,26 @@ def main() -> None:
 			pass
 
 		seen: Set[str] = set()  # tweet_id|url の複合キー
-		grouped: Dict[str, List[Tuple[str, bool]]] = defaultdict(list)
+		grouped: Dict[str, List[Tuple[str, bool, str]]] = defaultdict(list)
 
 		# 初回収集
-		for tweet_id, url, is_video in collect_media_from_view(page):
+		for tweet_id, url, is_video, author_id in collect_media_from_view(page):
 			key = f"{tweet_id}|{url}"
 			if key in seen:
 				continue
 			seen.add(key)
-			grouped[tweet_id].append((url, is_video))
+			grouped[tweet_id].append((url, is_video, author_id))
 
 		# スクロールしながら収集
 		for _ in tqdm(range(args.max_scrolls), desc="scroll"):
 			page.evaluate("window.scrollBy(0, window.innerHeight * 0.9)")
 			time.sleep(args.scroll_wait_ms / 1000.0)
-			for tweet_id, url, is_video in collect_media_from_view(page):
+			for tweet_id, url, is_video, author_id in collect_media_from_view(page):
 				key = f"{tweet_id}|{url}"
 				if key in seen:
 					continue
 				seen.add(key)
-				grouped[tweet_id].append((url, is_video))
+				grouped[tweet_id].append((url, is_video, author_id))
 
 		# ダウンロード
 		download_media(grouped, args.out, args.download_workers)
