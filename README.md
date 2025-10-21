@@ -1,6 +1,6 @@
 # auto-download-x-bookmark
 
-X（旧 Twitter）の「ブックマーク」に保存したポストに添付されている画像を、X API を使わずに（=有料プラン不要）Playwright によるブラウザ自動操作で収集・ダウンロードするツールです。
+X（旧 Twitter）の「ブックマーク」に保存したポストに添付されている画像・動画を、X API を使わずに（=有料プラン不要）Playwright によるブラウザ自動操作で収集・ダウンロードするツールです。
 
 注意:
 
@@ -39,6 +39,24 @@ mise run login
 mise run scrape
 ```
 
+## オプション（必要に応じて）
+
+- `mise.toml` の `scrape` タスク引数を編集してください。
+- 主な引数:
+  - `--storage`: ログイン状態を保存/読み込みする JSON（デフォルト: `storage_state.json`）
+  - `--out`: 画像・動画の保存先ディレクトリ（デフォルト: `downloads`）
+  - `--headless`: ヘッドレス実行（`true`/`false`、デフォルト: `true`）
+  - `--max-scrolls`: スクロール回数上限（デフォルト: 200）
+  - `--scroll-wait-ms`: スクロール後の待機時間ミリ秒（デフォルト: 1200）
+  - `--download-workers`: メディアダウンロード並列数（デフォルト: 8）
+
+## 保存される構成
+
+- `downloads/<tweet_id>/img_<index>_<author_id>.<ext>` のようにツイート ID ごとにフォルダ分けします。
+- 画像ファイルには `img_<index>_<author_id>.<ext>` の形式で Twitter ID が含まれます。
+- 動画ファイルは `vid_<index>.<ext>` の形式で保存されます。
+- 画像・動画 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
+
 ## Google Photos へのアップロード（オプション）
 
 ダウンロードした画像・動画を Google Photos にアップロードできます。
@@ -69,23 +87,6 @@ mise run photos-batch downloads
 - `downloads` ディレクトリ内のすべての画像・動画を Google Photos にアップロード
 - 各ファイルの説明にはツイート作成者の ID（`@username`）が設定されます
 - アップロード結果の統計が表示されます
-
-## オプション（必要に応じて）
-
-- `mise.toml` の `scrape` タスク引数を編集してください。
-- 主な引数:
-  - `--storage`: ログイン状態を保存/読み込みする JSON（デフォルト: `storage_state.json`）
-  - `--out`: 画像の保存先ディレクトリ（デフォルト: `downloads`）
-  - `--headless`: ヘッドレス実行（`true`/`false`、デフォルト: `true`）
-  - `--max-scrolls`: スクロール回数上限（デフォルト: 200）
-  - `--scroll-wait-ms`: スクロール後の待機時間ミリ秒（デフォルト: 1200）
-  - `--download-workers`: 画像ダウンロード並列数（デフォルト: 8）
-
-## 保存される構成
-
-- `downloads/<tweet_id>/img_<index>_<author_id>.<ext>` のようにツイート ID ごとにフォルダ分けします。
-- 画像・動画 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
-- ファイル名にツイート作成者の ID が含まれます（例: `img_01_username.jpg`）
 
 ## 参考
 

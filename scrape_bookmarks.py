@@ -18,13 +18,11 @@ ArticleMedia = Tuple[str, str, bool, str]  # (tweet_id, media_url, is_video, aut
 essential_selectors = {
 	"article": "article",
 	"image": 'article img[src*="pbs.twimg.com/media"]',
-	"video": 'article [data-testid="videoPlayer"] video[src*="video.twimg.com"]',
 	"status_link": 'a[href*="/status/"]',
-	"author_link": 'article a[href^="/"] [dir="ltr"]',  # ツイート作成者のリンク
 }
 
 
-def collect_media_from_view(page) -> List[ArticleMedia]:
+def collect_media_from_view(page, video_tweet_ids: Set[str]) -> List[ArticleMedia]:
 	media: List[ArticleMedia] = []
 	# 各 article ごとに、status リンクから tweet_id を引き、その配下のメディアを取得
 	articles = page.query_selector_all(essential_selectors["article"])
@@ -74,33 +72,14 @@ def collect_media_from_view(page) -> List[ArticleMedia]:
 				continue
 			media.append((tweet_id, to_orig_image_url(src), False, author_id))
 
-		# 動画を収集
-		for video in article.query_selector_all('[data-testid="videoPlayer"] video[src*="video.twimg.com"]'):
-			src = video.get_attribute("src")
-			if not src:
-				continue
-			media.append((tweet_id, src, True, author_id))
+		# 動画プレイヤーを検出してツイートIDを記録
+		video_player = article.query_selector('[data-testid="videoPlayer"]')
+		if video_player:
+			video_tweet_ids.add(tweet_id)
 	return media
 
 
-def infinite_scroll(page, max_scrolls: int, wait_ms: int) -> None:
-	last_height = 0
-	same_count = 0
-	for i in range(max_scrolls):
-		page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-		time.sleep(wait_ms / 1000.0)
-		# 高さ変化がない場合はカウント
-		height = page.evaluate("document.body.scrollHeight")
-		if height == last_height:
-			same_count += 1
-			if same_count >= 3:
-				break
-		else:
-			same_count = 0
-			last_height = height
-
-
-def download_media(grouped: Dict[str, List[Tuple[str, bool, str]]], out_dir: str, workers: int) -> None:
+def download_media(grouped: Dict[str, List[Tuple[str, bool, str]]], out_dir: str) -> None:
 	ensure_dir(out_dir)
 
 	# 統計用
@@ -165,15 +144,28 @@ def main() -> None:
 	parser.add_argument("--headless", default="true", choices=["true", "false"], help="Run headless or not")
 	parser.add_argument("--max-scrolls", type=int, default=200, help="Max scroll iterations")
 	parser.add_argument("--scroll-wait-ms", type=int, default=1200, help="Wait ms after each scroll")
-	parser.add_argument("--download-workers", type=int, default=8, help="Download parallelism (reserved)")
 	args = parser.parse_args()
 
 	headless = args.headless.lower() == "true"
 
+	# ネットワークリクエストから動画URLをキャプチャ
+	video_urls_captured: Set[str] = set()
+	
+	def capture_video_urls(response):
+		"""ネットワークレスポンスから動画URLをキャプチャ"""
+		url = response.url
+		# 動画ファイルのURLをキャプチャ
+		if "video.twimg.com" in url and (".mp4" in url or ".mov" in url or ".webm" in url):
+			video_urls_captured.add(url)
+	
 	with sync_playwright() as p:
 		browser = p.chromium.launch(headless=headless)
 		context = browser.new_context(storage_state=args.storage)
 		page = context.new_page()
+		
+		# ネットワークレスポンスを監視
+		page.on("response", capture_video_urls)
+		
 		page.set_default_timeout(15000)
 		try:
 			page.goto("https://x.com/i/bookmarks", wait_until="domcontentloaded")
@@ -189,9 +181,10 @@ def main() -> None:
 
 		seen: Set[str] = set()  # tweet_id|url の複合キー
 		grouped: Dict[str, List[Tuple[str, bool, str]]] = defaultdict(list)
+		video_tweet_ids: Set[str] = set()  # 動画プレイヤーがあるツイートのID
 
 		# 初回収集
-		for tweet_id, url, is_video, author_id in collect_media_from_view(page):
+		for tweet_id, url, is_video, author_id in collect_media_from_view(page, video_tweet_ids):
 			key = f"{tweet_id}|{url}"
 			if key in seen:
 				continue
@@ -200,17 +193,38 @@ def main() -> None:
 
 		# スクロールしながら収集
 		for _ in tqdm(range(args.max_scrolls), desc="scroll"):
-			page.evaluate("window.scrollBy(0, window.innerHeight * 0.9)")
+			# より小さなスクロール幅で確実にツイートを取得
+			page.evaluate("window.scrollBy(0, window.innerHeight * 0.5)")
 			time.sleep(args.scroll_wait_ms / 1000.0)
-			for tweet_id, url, is_video, author_id in collect_media_from_view(page):
+			
+			# 新しいコンテンツの読み込みを待つ
+			time.sleep(0.5)
+			
+			for tweet_id, url, is_video, author_id in collect_media_from_view(page, video_tweet_ids):
 				key = f"{tweet_id}|{url}"
 				if key in seen:
 					continue
 				seen.add(key)
 				grouped[tweet_id].append((url, is_video, author_id))
 
+		# キャプチャした動画URLを動画プレイヤーがあるツイートに追加
+		if video_urls_captured and video_tweet_ids:
+			# 動画プレイヤーがあるツイートに対してのみ動画URLを追加
+			video_url_list = list(video_urls_captured)
+			for idx, tweet_id in enumerate(video_tweet_ids):
+				# このツイートに動画URLを追加
+				if idx < len(video_url_list):
+					video_url = video_url_list[idx]
+					key = f"{tweet_id}|{video_url}"
+					if key not in seen:
+						# ツイートがgroupedにない場合は作成
+						if tweet_id not in grouped:
+							grouped[tweet_id] = []
+						grouped[tweet_id].append((video_url, True, "unknown"))
+						seen.add(key)
+		
 		# ダウンロード
-		download_media(grouped, args.out, args.download_workers)
+		download_media(grouped, args.out)
 		browser.close()
 
 
