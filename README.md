@@ -33,11 +33,42 @@ mise run login
 - ブラウザが開いたら X にログインしてください。
 - ブックマークページ（`https://x.com/i/bookmarks`）が表示され、ブックマークが読める状態になったら、ターミナルの指示に従って保存を完了します。
 
-4. 画像のダウンロード実行
+4. 画像・動画のダウンロード実行
 
 ```bash
 mise run scrape
 ```
+
+## Google Photos へのアップロード（オプション）
+
+ダウンロードした画像・動画を Google Photos にアップロードできます。
+
+### 事前準備
+
+1. Google Cloud Console でプロジェクトを作成
+2. Google Photos Library API を有効化
+3. OAuth 2.0 クライアント ID（デスクトップアプリケーション）を作成
+4. `credentials.json` ファイルをダウンロードしてプロジェクトルートに配置
+
+詳細な手順は `GOOGLE_PHOTOS_SETUP.md` を参照してください。
+
+### 認証
+
+```bash
+mise run photos-auth
+```
+
+初回実行時にブラウザが開き、Google アカウントでの認証が求められます。
+
+### バッチアップロード
+
+```bash
+mise run photos-batch downloads
+```
+
+- `downloads` ディレクトリ内のすべての画像・動画を Google Photos にアップロード
+- 各ファイルの説明にはツイート作成者の ID（`@username`）が設定されます
+- アップロード結果の統計が表示されます
 
 ## オプション（必要に応じて）
 
@@ -52,8 +83,9 @@ mise run scrape
 
 ## 保存される構成
 
-- `downloads/<tweet_id>/img_<index>.<ext>` のようにツイート ID ごとにフォルダ分けします。
-- 画像 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
+- `downloads/<tweet_id>/img_<index>_<author_id>.<ext>` のようにツイート ID ごとにフォルダ分けします。
+- 画像・動画 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
+- ファイル名にツイート作成者の ID が含まれます（例: `img_01_username.jpg`）
 
 ## 参考
 
