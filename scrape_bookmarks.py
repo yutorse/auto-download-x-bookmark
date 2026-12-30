@@ -1,15 +1,24 @@
 import argparse
 import os
 import re
+import sys
 import time
 from collections import defaultdict
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from tqdm import tqdm
 
-from utils import ensure_dir, sanitize_filename, derive_filename_from_url, to_orig_image_url, extract_tweet_id_from_article_href
+from utils import (
+	ensure_dir,
+	sanitize_filename,
+	derive_filename_from_url,
+	to_orig_image_url,
+	extract_tweet_id_from_article_href,
+	pick_best_video_m3u8,
+	download_twitter_video_playlist,
+)
 
 
 ArticleMedia = Tuple[str, str, bool, str]  # (tweet_id, media_url, is_video, author_id)
@@ -22,7 +31,55 @@ essential_selectors = {
 }
 
 
-def collect_media_from_view(page, video_tweet_ids: Set[str]) -> List[ArticleMedia]:
+def article_has_video(article) -> bool:
+	if article.query_selector("video"):
+		return True
+	if article.query_selector('[data-testid="videoPlayer"]'):
+		return True
+	return article.query_selector('img[src*="amplify_video_thumb"]') is not None
+
+
+def open_bookmarks(page) -> None:
+	page.goto("https://x.com/i/bookmarks", wait_until="domcontentloaded")
+	page.wait_for_timeout(3000)
+	if "/bookmarks" not in page.url:
+		print(f"注意: ブックマークではなく {page.url} を表示しています。", file=sys.stderr)
+
+
+def capture_video_from_article(video_page, article, wait_ms: int) -> Optional[str]:
+	"""一覧では再生済みだと URL を取り逃すため、投稿ページで MP4 を取得する。"""
+	status_link = article.query_selector(essential_selectors["status_link"])
+	if not status_link:
+		return None
+	href = status_link.get_attribute("href") or ""
+	if "/status/" not in href:
+		return None
+	status_url = href if href.startswith("http") else f"https://x.com{href}"
+
+	captured: List[str] = []
+
+	def on_response(response) -> None:
+		if "video.twimg.com" in response.url:
+			captured.append(response.url)
+
+	video_page.on("response", on_response)
+	try:
+		video_page.goto(status_url, wait_until="domcontentloaded", timeout=60000)
+		video_page.wait_for_timeout(wait_ms)
+		return pick_best_video_m3u8(captured)
+	except Exception:
+		return None
+	finally:
+		video_page.remove_listener("response", on_response)
+
+
+def collect_media_from_view(
+	page,
+	video_page,
+	capture_videos: bool,
+	video_wait_ms: int,
+	resolved_video_tweets: Set[str],
+) -> List[ArticleMedia]:
 	media: List[ArticleMedia] = []
 	# 各 article ごとに、status リンクから tweet_id を引き、その配下のメディアを取得
 	articles = page.query_selector_all(essential_selectors["article"])
@@ -72,10 +129,11 @@ def collect_media_from_view(page, video_tweet_ids: Set[str]) -> List[ArticleMedi
 				continue
 			media.append((tweet_id, to_orig_image_url(src), False, author_id))
 
-		# 動画プレイヤーを検出してツイートIDを記録
-		video_player = article.query_selector('[data-testid="videoPlayer"]')
-		if video_player:
-			video_tweet_ids.add(tweet_id)
+		if article_has_video(article) and capture_videos and tweet_id not in resolved_video_tweets:
+			video_url = capture_video_from_article(video_page, article, video_wait_ms)
+			if video_url:
+				resolved_video_tweets.add(tweet_id)
+				media.append((tweet_id, video_url, True, author_id))
 	return media
 
 
@@ -89,8 +147,9 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool, str]]], out_dir: str
 	failed_details = []
 
 	# 直列でも十分だが、HTTP/2 + keep-alive である程度高速
-	with httpx.Client(follow_redirects=True, timeout=30.0, headers={
-		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X)"
+	with httpx.Client(follow_redirects=True, timeout=120.0, headers={
+		"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X)",
+		"Referer": "https://x.com/",
 	}) as client:
 		for tweet_id, media_list in tqdm(grouped.items(), desc="tweets"):
 			tweet_dir = f"{out_dir}/{sanitize_filename(tweet_id)}"
@@ -103,10 +162,13 @@ def download_media(grouped: Dict[str, List[Tuple[str, bool, str]]], out_dir: str
 					filename = f"{name}_{author_id}{ext}"
 				path = f"{tweet_dir}/{filename}"
 				try:
-					r = client.get(url)
-					r.raise_for_status()
-					with open(path, "wb") as f:
-						f.write(r.content)
+					if is_video and ".m3u8" in url:
+						download_twitter_video_playlist(client, url, path)
+					else:
+						r = client.get(url)
+						r.raise_for_status()
+						with open(path, "wb") as f:
+							f.write(r.content)
 					successful_downloads += 1
 				except Exception as e:
 					failed_downloads += 1
@@ -141,37 +203,51 @@ def main() -> None:
 	parser = argparse.ArgumentParser(description="Scrape X bookmarks media (images and videos) without API")
 	parser.add_argument("--storage", default="storage_state.json", help="Path to storage state json")
 	parser.add_argument("--out", default="downloads", help="Output directory")
-	parser.add_argument("--headless", default="true", choices=["true", "false"], help="Run headless or not")
+	parser.add_argument(
+		"--headless",
+		default="false",
+		choices=["true", "false"],
+		help="Run headless or not (X は headless を拒否することが多いので false 推奨)",
+	)
 	parser.add_argument("--max-scrolls", type=int, default=200, help="Max scroll iterations")
 	parser.add_argument("--scroll-wait-ms", type=int, default=1200, help="Wait ms after each scroll")
+	parser.add_argument(
+		"--capture-videos",
+		default="true",
+		choices=["true", "false"],
+		help="動画ツイートで再生を試みて MP4 を保存（時間がかかります）",
+	)
+	parser.add_argument("--video-wait-ms", type=int, default=8000, help="動画が画面内に入ったあと MP4 URL を待つ時間")
 	args = parser.parse_args()
 
 	headless = args.headless.lower() == "true"
+	capture_videos = args.capture_videos.lower() == "true"
 
-	# ネットワークリクエストから動画URLをキャプチャ
-	video_urls_captured: Set[str] = set()
-	
-	def capture_video_urls(response):
-		"""ネットワークレスポンスから動画URLをキャプチャ"""
-		url = response.url
-		# 動画ファイルのURLをキャプチャ
-		if "video.twimg.com" in url and (".mp4" in url or ".mov" in url or ".webm" in url):
-			video_urls_captured.add(url)
-	
+	if headless:
+		print("注意: headless モードでは X がアクセスを拒否することがあります。", file=sys.stderr)
+		print("      ERR_HTTP_RESPONSE_CODE_FAILURE のときは --headless false を試してください。", file=sys.stderr)
+
 	with sync_playwright() as p:
-		browser = p.chromium.launch(headless=headless)
-		context = browser.new_context(storage_state=args.storage)
+		browser = p.chromium.launch(
+			headless=headless,
+			channel="chrome",
+			ignore_default_args=["--enable-automation"],
+		)
+		context = browser.new_context(storage_state=args.storage, locale="ja-JP")
 		page = context.new_page()
-		
-		# ネットワークレスポンスを監視
-		page.on("response", capture_video_urls)
-		
+		video_page = context.new_page()
 		page.set_default_timeout(15000)
+		video_page.set_default_timeout(60000)
 		try:
-			page.goto("https://x.com/i/bookmarks", wait_until="domcontentloaded")
+			open_bookmarks(page)
 		except PlaywrightTimeout:
-			# DOM が遅い場合もあるので継続
 			pass
+		except Exception as e:
+			if "ERR_HTTP_RESPONSE_CODE_FAILURE" in str(e):
+				sys.exit(
+					"ブックマークを開けませんでした（X が headless を拒否している可能性があります）。\n"
+					"  --headless false で再実行してください。"
+				)
 
 		# 最初の描画待ち（タイムラインが空の場合はそのまま続行）
 		try:
@@ -181,50 +257,44 @@ def main() -> None:
 
 		seen: Set[str] = set()  # tweet_id|url の複合キー
 		grouped: Dict[str, List[Tuple[str, bool, str]]] = defaultdict(list)
-		video_tweet_ids: Set[str] = set()  # 動画プレイヤーがあるツイートのID
+		resolved_video_tweets: Set[str] = set()
 
-		# 初回収集
-		for tweet_id, url, is_video, author_id in collect_media_from_view(page, video_tweet_ids):
-			key = f"{tweet_id}|{url}"
-			if key in seen:
-				continue
-			seen.add(key)
-			grouped[tweet_id].append((url, is_video, author_id))
-
-		# スクロールしながら収集
-		for _ in tqdm(range(args.max_scrolls), desc="scroll"):
-			# より小さなスクロール幅で確実にツイートを取得
-			page.evaluate("window.scrollBy(0, window.innerHeight * 0.5)")
-			time.sleep(args.scroll_wait_ms / 1000.0)
-			
-			# 新しいコンテンツの読み込みを待つ
-			time.sleep(0.5)
-			
-			for tweet_id, url, is_video, author_id in collect_media_from_view(page, video_tweet_ids):
+		def ingest(media_items: List[ArticleMedia]) -> None:
+			for tweet_id, url, is_video, author_id in media_items:
 				key = f"{tweet_id}|{url}"
 				if key in seen:
 					continue
 				seen.add(key)
 				grouped[tweet_id].append((url, is_video, author_id))
 
-		# キャプチャした動画URLを動画プレイヤーがあるツイートに追加
-		if video_urls_captured and video_tweet_ids:
-			# 動画プレイヤーがあるツイートに対してのみ動画URLを追加
-			video_url_list = list(video_urls_captured)
-			for idx, tweet_id in enumerate(video_tweet_ids):
-				# このツイートに動画URLを追加
-				if idx < len(video_url_list):
-					video_url = video_url_list[idx]
-					key = f"{tweet_id}|{video_url}"
-					if key not in seen:
-						# ツイートがgroupedにない場合は作成
-						if tweet_id not in grouped:
-							grouped[tweet_id] = []
-						grouped[tweet_id].append((video_url, True, "unknown"))
-						seen.add(key)
-		
+		ingest(
+			collect_media_from_view(
+				page, video_page, capture_videos, args.video_wait_ms, resolved_video_tweets
+			)
+		)
+
+		for _ in tqdm(range(args.max_scrolls), desc="scroll"):
+			page.evaluate(
+				"""() => {
+				  const article = document.querySelector('article');
+				  const fallback = window.innerHeight * 0.28;
+				  const step = article
+				    ? Math.min(article.offsetHeight * 0.75, window.innerHeight * 0.35)
+				    : fallback;
+				  window.scrollBy(0, Math.max(step, 180));
+				}"""
+			)
+			time.sleep(args.scroll_wait_ms / 1000.0)
+			time.sleep(0.5)
+			ingest(
+				collect_media_from_view(
+					page, video_page, capture_videos, args.video_wait_ms, resolved_video_tweets
+				)
+			)
+
 		# ダウンロード
 		download_media(grouped, args.out)
+		video_page.close()
 		browser.close()
 
 

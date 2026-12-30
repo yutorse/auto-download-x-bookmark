@@ -1,15 +1,16 @@
 [tools]
 python = "3.12.6"
 uv = "latest"
+ffmpeg = "9.1.0"
 
 [settings]
 python.uv_venv_auto = true
 
 [tasks]
 setup = "uv venv --seed && uv pip install -r requirements.txt && uv run -m playwright install"
-login = "uv run login.py --storage storage_state.json"
-scrape = "uv run scrape_bookmarks.py --storage storage_state.json --out downloads --headless true --max-scrolls 100"
+import-cookies = "uv run import_cookies.py"
+scrape = "uv run scrape_bookmarks.py --storage storage_state.json --out downloads --headless false --max-scrolls 100"
+scrape-test = "uv run scrape_bookmarks.py --storage storage_state.json --out downloads_verify_test --headless false --max-scrolls 1 --video-wait-ms 8000"
 photos-auth = "uv run photos_auth.py --test"
 photos-upload = "uv run photos_upload.py"
 photos-batch = "uv run photos_batch_upload.py"
-

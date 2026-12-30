@@ -1,10 +1,12 @@
 .DS_Store
-.user-data
 .venv
+downloads_verify_test
 .python-version.uv
 uv.lock
 downloads
 storage_state.json
+x_cookies.json
 credentials.json
 token.json
 __pycache__
+*.log

@@ -4,7 +4,7 @@ X（旧 Twitter）の「ブックマーク」に保存したポストに添付�
 
 注意:
 
-- 本ツールはブラウザにログイン済みのユーザーセッション（`storage_state.json`）を利用します。最初に手動ログインが必要です。
+- 本ツールは `storage_state.json` に保存したログインセッションを利用します。普段の Chrome からクッキーを取り込んで作成します。
 - X の仕様変更により動作が変わる可能性があります。
 - 利用は自己責任でお願いします。
 
@@ -22,40 +22,50 @@ mise install
 mise run setup
 ```
 
-- `uv`が自動で仮想環境を作成・利用します（`python.uv_venv_auto=true`）。参考: [mise + uv](https://mise.jdx.dev/mise-cookbook/python.html#mise-uv)
+`uv` が自動で仮想環境を作成・利用します（`python.uv_venv_auto=true`）。参考: [mise + uv](https://mise.jdx.dev/mise-cookbook/python.html#mise-uv)
 
-3. 一度だけログイン用ブラウザを起動してセッション保存
+3. ログイン状態を `storage_state.json` に保存
 
-```bash
-mise run login
-```
+普段の Chrome で x.com にログインできる状態にし、クッキーをエクスポートします。
 
-- ブラウザが開いたら X にログインしてください。
-- ブックマークページ（`https://x.com/i/bookmarks`）が表示され、ブックマークが読める状態になったら、ターミナルの指示に従って保存を完了します。
-
-4. 画像・動画のダウンロード実行
+1. [Cookie-Editor](https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm) などをインストール
+2. `https://x.com` を開き、拡張機能で **Export**（JSON）→ プロジェクトに `x_cookies.json` として保存
+3. 次を実行:
 
 ```bash
-mise run scrape
+mise run import-cookies -- x_cookies.json
 ```
+
+セッションの有効期限が切れたら、同じ手順で `x_cookies.json` を更新して `import-cookies` を再実行してください。
+
+4. 画像・動画のダウンロード
+
+```bash
+mise run scrape-test   # 少数件の動作確認
+mise run scrape        # 本番（downloads/ に保存）
+```
+
+`scrape` 実行時は Chrome ウィンドウが表示されます（X は headless を拒否しやすいため、デフォルトは `--headless false`）。
 
 ## オプション（必要に応じて）
 
-- `mise.toml` の `scrape` タスク引数を編集してください。
-- 主な引数:
-  - `--storage`: ログイン状態を保存/読み込みする JSON（デフォルト: `storage_state.json`）
-  - `--out`: 画像・動画の保存先ディレクトリ（デフォルト: `downloads`）
-  - `--headless`: ヘッドレス実行（`true`/`false`、デフォルト: `true`）
-  - `--max-scrolls`: スクロール回数上限（デフォルト: 200）
-  - `--scroll-wait-ms`: スクロール後の待機時間ミリ秒（デフォルト: 1200）
-  - `--download-workers`: メディアダウンロード並列数（デフォルト: 8）
+`mise.toml` の `scrape` / `scrape-test` タスク引数を編集するか、直接 `uv run scrape_bookmarks.py` を実行してください。
+
+主な引数:
+
+- `--storage`: ログイン状態 JSON（デフォルト: `storage_state.json`）
+- `--out`: 保存先ディレクトリ（デフォルト: `downloads`）
+- `--headless`: `true` / `false`（デフォルト: `false`）
+- `--max-scrolls`: スクロール回数上限（デフォルト: 200）
+- `--scroll-wait-ms`: スクロール後の待機ミリ秒（デフォルト: 1200）
 
 ## 保存される構成
 
 - `downloads/<tweet_id>/img_<index>_<author_id>.<ext>` のようにツイート ID ごとにフォルダ分けします。
 - 画像ファイルには `img_<index>_<author_id>.<ext>` の形式で Twitter ID が含まれます。
-- 動画ファイルは `vid_<index>.<ext>` の形式で保存されます。
-- 画像・動画 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
+- 動画ファイルは `vid_<index>_<author_id>.mp4` の形式で保存します（HLS プレイリストから全セグメントを結合。`mise.toml` の `ffmpeg` で再生しやすい形式に remux します）。
+- 画像 URL は `name=orig`（可能な限り原寸）に置き換えて保存を試みます。
+- 動画だけ止めたい場合: `--capture-videos false`
 
 ## Google Photos へのアップロード（オプション）
 
@@ -95,4 +105,4 @@ mise run photos-batch downloads
 
 ## ライセンス
 
-- MIT
+MIT

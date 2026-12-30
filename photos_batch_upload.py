@@ -10,6 +10,7 @@ import mimetypes
 import requests
 from typing import Optional, Dict, Any, List
 from pathlib import Path
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -38,8 +39,12 @@ class GooglePhotosBatchUploader:
 		if not creds or not creds.valid:
 			if creds and creds.expired and creds.refresh_token:
 				print("🔄 トークンを更新中...")
-				creds.refresh(Request())
-			else:
+				try:
+					creds.refresh(Request())
+				except RefreshError:
+					print("⚠️ トークン更新に失敗しました。ブラウザで再認証します...")
+					creds = None
+			if not creds or not creds.valid:
 				if not os.path.exists(self.credentials_file):
 					print(f"❌ 認証ファイルが見つかりません: {self.credentials_file}")
 					print("Google Cloud ConsoleでOAuth 2.0クライアントIDを作成し、")
@@ -164,6 +169,8 @@ class GooglePhotosBatchUploader:
 			# ディレクトリ内のファイルを処理
 			for file_path in tweet_dir.iterdir():
 				if not file_path.is_file():
+					continue
+				if file_path.name.startswith("."):
 					continue
 				
 				# ファイル名からauthor_idを抽出
